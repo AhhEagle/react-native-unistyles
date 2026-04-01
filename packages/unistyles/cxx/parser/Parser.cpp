@@ -488,8 +488,15 @@ jsi::Object parser::Parser::parseFirstLevel(jsi::Runtime& rt, Unistyle::Shared u
             return;
         }
 
+        // undefined/null means "unset" — skip to avoid propagating values
+        // that have no folly::dynamic representation and will crash in
+        // parseStylesToShadowTreeStyles -> jsi::dynamicFromValue
+        if (propertyValue.isUndefined() || propertyValue.isNull()) {
+            return;
+        }
+
         // primitives
-        if (propertyValue.isNumber() || propertyValue.isString() || propertyValue.isUndefined() || propertyValue.isNull()) {
+        if (propertyValue.isNumber() || propertyValue.isString()) {
             parsedStyle.setProperty(rt, jsi::PropNameID::forUtf8(rt, propertyName), propertyValue);
 
             return;
@@ -543,7 +550,11 @@ jsi::Object parser::Parser::parseFirstLevel(jsi::Runtime& rt, Unistyle::Shared u
         }
 
         if (propertyName == "shadowOffset" || propertyName == "textShadowOffset") {
-            parsedStyle.setProperty(rt, jsi::PropNameID::forUtf8(rt, propertyName), this->parseSecondLevel(rt, unistyle, propertyValue));
+            auto parsed = this->parseSecondLevel(rt, unistyle, propertyValue);
+
+            if (!parsed.isUndefined() && !parsed.isNull()) {
+                parsedStyle.setProperty(rt, jsi::PropNameID::forUtf8(rt, propertyName), std::move(parsed));
+            }
 
             return;
         }
@@ -556,8 +567,11 @@ jsi::Object parser::Parser::parseFirstLevel(jsi::Runtime& rt, Unistyle::Shared u
 
         // 'mq' or 'breakpoints'
         auto valueFromBreakpoint = getValueFromBreakpoints(rt, unistyle, propertyValueObject);
+        auto parsed = this->parseSecondLevel(rt, unistyle, valueFromBreakpoint);
 
-        parsedStyle.setProperty(rt, jsi::PropNameID::forUtf8(rt, propertyName), this->parseSecondLevel(rt, unistyle, valueFromBreakpoint));
+        if (!parsed.isUndefined() && !parsed.isNull()) {
+            parsedStyle.setProperty(rt, jsi::PropNameID::forUtf8(rt, propertyName), std::move(parsed));
+        }
     });
 
     if (shouldParseVariants && variants.has_value()) {
@@ -644,9 +658,13 @@ jsi::Value parser::Parser::parseTransforms(jsi::Runtime& rt, Unistyle::Shared un
 
         auto parsedResult = this->parseSecondLevel(rt, unistyle, value);
 
+        if (!parsedResult.isObject()) {
+            return;
+        }
+
         helpers::enumerateJSIObject(rt, parsedResult.asObject(rt), [&](const std::string& propertyName, jsi::Value& propertyValue){
             // we shouldn't allow undefined in transforms, simply remove entire object from array
-            if (!propertyValue.isUndefined()) {
+            if (!propertyValue.isUndefined() && !propertyValue.isNull()) {
                 parsedTransforms.emplace_back(std::move(parsedResult));
             }
         });
@@ -846,6 +864,10 @@ jsi::Object parser::Parser::parseVariants(jsi::Runtime& rt, Unistyle::Shared uni
     jsi::Array propertyNames = obj.getPropertyNames(rt);
 
     helpers::enumerateJSIObject(rt, obj, [&](const std::string& groupName, jsi::Value& groupValue) {
+        if (!groupValue.isObject()) {
+            return;
+        }
+
         // try to match groupName to selected variants
         auto it = std::find_if(
             variants.cbegin(),
@@ -863,13 +885,19 @@ jsi::Object parser::Parser::parseVariants(jsi::Runtime& rt, Unistyle::Shared uni
         auto styles = this->getStylesForVariant(rt, groupName, groupValue.asObject(rt), selectedVariant, variants);
 
         // oops, invalid variant
-        if (styles.isUndefined() || !styles.isObject()) {
+        if (styles.isUndefined() || styles.isNull() || !styles.isObject()) {
             return;
         }
 
-        auto parsedNestedStyles = this->parseSecondLevel(rt, unistyle, styles).asObject(rt);
+        auto parsedNestedStyles = this->parseSecondLevel(rt, unistyle, styles);
 
-        helpers::mergeJSIObjects(rt, parsedVariant, parsedNestedStyles);
+        if (parsedNestedStyles.isUndefined() || parsedNestedStyles.isNull() || !parsedNestedStyles.isObject()) {
+            return;
+        }
+
+        auto parsedNestedStylesObj = parsedNestedStyles.asObject(rt);
+
+        helpers::mergeJSIObjects(rt, parsedVariant, parsedNestedStylesObj);
     });
 
     return parsedVariant;
@@ -913,9 +941,20 @@ jsi::Object parser::Parser::parseCompoundVariants(jsi::Runtime& rt, Unistyle::Sh
         // check if every condition for given compound variant is met
         if (this->shouldApplyCompoundVariants(rt, variants, valueObject)) {
             auto styles = valueObject.getProperty(rt, "styles");
-            auto parsedNestedStyles = this->parseSecondLevel(rt, unistyle, styles).asObject(rt);
 
-            unistyles::helpers::mergeJSIObjects(rt, parsedCompoundVariants, parsedNestedStyles);
+            if (styles.isUndefined() || styles.isNull()) {
+                return;
+            }
+
+            auto parsedNestedStyles = this->parseSecondLevel(rt, unistyle, styles);
+
+            if (parsedNestedStyles.isUndefined() || parsedNestedStyles.isNull() || !parsedNestedStyles.isObject()) {
+                return;
+            }
+
+            auto parsedNestedStylesObj = parsedNestedStyles.asObject(rt);
+
+            unistyles::helpers::mergeJSIObjects(rt, parsedCompoundVariants, parsedNestedStylesObj);
         }
     });
 
@@ -978,6 +1017,10 @@ jsi::Value parser::Parser::parseSecondLevel(jsi::Runtime &rt, Unistyle::Shared u
     jsi::Object parsedStyle = jsi::Object(rt);
 
     helpers::enumerateJSIObject(rt, nestedObjectStyle, [&](const std::string& propertyName, jsi::Value& propertyValue){
+        if (propertyValue.isUndefined() || propertyValue.isNull()) {
+            return;
+        }
+
         // special case as we need to convert it to jsi::Array<jsi::Object>
         // possible with variants and compoundVariants
         if (propertyName == "boxShadow" && propertyValue.isString()) {
@@ -987,7 +1030,7 @@ jsi::Value parser::Parser::parseSecondLevel(jsi::Runtime &rt, Unistyle::Shared u
         }
 
         // primitives, bool is possible for boxShadow inset
-        if (propertyValue.isString() || propertyValue.isNumber() || propertyValue.isUndefined() || propertyValue.isNull() || propertyValue.isBool()) {
+        if (propertyValue.isString() || propertyValue.isNumber() || propertyValue.isBool()) {
             parsedStyle.setProperty(rt, propertyName.c_str(), propertyValue);
 
             return;
@@ -1063,6 +1106,13 @@ folly::dynamic parser::Parser::parseStylesToShadowTreeStyles(jsi::Runtime& rt, c
             rt,
             unistyleData->parsedStyle.value(),
             [this, &rt, &state, &convertedStyles](const std::string& propertyName, jsi::Value& propertyValue) {
+                // undefined/null cannot be represented in folly::dynamic and will
+                // crash inside jsi::dynamicFromValue — skip them entirely.
+                // This matches React Native's behavior where undefined means "unset".
+                if (propertyValue.isUndefined() || propertyValue.isNull()) {
+                    return;
+                }
+
                 if (this->isColor(propertyName)) {
                     if (propertyValue.isString()) {
                         convertedStyles.setProperty(
@@ -1112,6 +1162,10 @@ folly::dynamic parser::Parser::parseStylesToShadowTreeStyles(jsi::Runtime& rt, c
                     rt,
                     arrValue,
                     [this, &rt, &state, &propertyName, &parsedArray](size_t i, jsi::Value& nestedValue) {
+                        if (nestedValue.isUndefined() || nestedValue.isNull()) {
+                            return;
+                        }
+
                         if (nestedValue.isObject()) {
                             jsi::Object obj(rt);
 
@@ -1119,6 +1173,10 @@ folly::dynamic parser::Parser::parseStylesToShadowTreeStyles(jsi::Runtime& rt, c
                                 rt,
                                 nestedValue.asObject(rt),
                                 [this, &rt, &state, &obj](const std::string& nestedPropName, jsi::Value& nestedPropValue) {
+                                    if (nestedPropValue.isUndefined() || nestedPropValue.isNull()) {
+                                        return;
+                                    }
+
                                     if (this->isColor(nestedPropName)) {
                                         if (nestedPropValue.isString()) {
                                             obj.setProperty(
@@ -1152,6 +1210,10 @@ folly::dynamic parser::Parser::parseStylesToShadowTreeStyles(jsi::Runtime& rt, c
                                             rt,
                                             nestedObj,
                                             [this, &rt, &state, &parsedNestedObj](const std::string& secondLevelPropName, jsi::Value& secondLevelPropValue) {
+                                                if (secondLevelPropValue.isUndefined() || secondLevelPropValue.isNull()) {
+                                                    return;
+                                                }
+
                                                 if (this->isColor(secondLevelPropName) && secondLevelPropValue.isString()) {
                                                     parsedNestedObj.setProperty(
                                                         rt,

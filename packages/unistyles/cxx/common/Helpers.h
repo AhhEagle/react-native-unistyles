@@ -69,6 +69,10 @@ inline void defineHiddenProperty(jsi::Runtime& rt, jsi::Object& object, const st
 
 inline jsi::Object& mergeJSIObjects(jsi::Runtime&rt, jsi::Object& obj1, jsi::Object& obj2) {
     helpers::enumerateJSIObject(rt, obj2, [&](const std::string& propertyName, jsi::Value& propertyValue){
+        if (propertyValue.isUndefined() || propertyValue.isNull()) {
+            return;
+        }
+
         obj1.setProperty(rt, propertyName.c_str(), propertyValue);
     });
 
